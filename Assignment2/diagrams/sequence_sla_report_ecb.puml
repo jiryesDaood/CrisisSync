@@ -1,0 +1,187 @@
+@startuml
+title Sequence 2 - Generate and View SLA Compliance Reports
+
+actor "clock : System Clock" as Clock
+actor "admin : System Administrator" as Admin
+boundary "scheduler : MonthlyReportScheduler" as Sch
+boundary "ui : ReportsScreen" as UI
+control "acc : AdminClientControl" as ACC
+control "client : CrisisSyncClient" as Client
+control "server : CrisisSyncServer" as Server
+control "auth : AuthControl" as Auth
+control "reportCtrl : ReportControl" as RCtl
+control "slaGen : SlaReportGenerator" as Gen
+control "dbm : DatabaseConnectionManager" as DBM
+control "incidentDao : IncidentDAO" as IDAO
+control "reportDao : ReportDAO" as RDAO
+control "auditDao : AuditLogDAO" as LOG
+entity "report : SlaComplianceReport" as Rep
+entity "row : SlaReportRow" as Row
+
+== Automatic generation at 00:05 on the 1st of every month (also on server start-up for missed months) ==
+
+Clock -> Sch : onMonthStarted(now)
+activate Sch
+Sch -> RCtl : generateMonthlyReports(previousMonth)
+activate RCtl
+RCtl -> DBM : getConnection()
+activate DBM
+DBM --> RCtl : conn
+deactivate DBM
+RCtl -> RDAO : exists(conn, SLA_COMPLIANCE, previousMonth)
+activate RDAO
+RDAO --> RCtl : exists
+deactivate RDAO
+
+alt report for the month does not exist yet
+  RCtl -> Gen : generate(previousMonth)
+  activate Gen
+  Gen -> Gen : collectData(previousMonth)
+  activate Gen
+  Gen -> DBM : getConnection()
+  activate DBM
+  DBM --> Gen : conn
+  deactivate DBM
+  Gen -> IDAO : findQualifyingForSla(conn, previousMonth)
+  activate IDAO
+  note right of IDAO
+    Closed incidents whose closing time is in the month
+    and that have at least one Completed task (D-08)
+  end note
+  IDAO --> Gen : incidents
+  deactivate IDAO
+  deactivate Gen
+  Gen -> Gen : buildReport(previousMonth)
+  activate Gen
+  create Rep
+  Gen --> Rep : <<create>> SlaComplianceReport(previousMonth)
+  loop for each of the 5 incident types
+    create Row
+    Gen --> Row : <<create>> SlaReportRow(incidentType, incidentCount, meanTimeToCompletion)
+    note right of Row
+      mean = average of (last Completed task - incident opening);
+      count 0 gives mean "N/A" (D-07, FR-18)
+    end note
+  end
+  deactivate Gen
+  Gen --> RCtl : report
+  deactivate Gen
+  RCtl -> RDAO : save(conn, report)
+  activate RDAO
+  deactivate RDAO
+  RCtl -> LOG : append(conn, entry)
+  activate LOG
+  deactivate LOG
+else report for the month already exists
+  note right of RCtl : nothing is generated (exactly once per month, NFR-10)
+end
+deactivate RCtl
+deactivate Sch
+
+== Administrator views stored reports of different months ==
+
+Admin -> UI : onReportsOpened()
+activate UI
+UI -> ACC : loadStoredReports()
+activate ACC
+ACC -> Client : sendAndWait(GET_STORED_REPORTS, null)
+activate Client
+Client -> Server : handleMessageFromClient(msg, client)
+activate Server
+Server -> Auth : verifyRole(user, SYSTEM_ADMINISTRATOR)
+activate Auth
+Auth --> Server : isAdmin
+deactivate Auth
+
+alt user is a System Administrator
+  Server -> RCtl : getStoredReports(user)
+  activate RCtl
+  RCtl -> DBM : getConnection()
+  activate DBM
+  DBM --> RCtl : conn
+  deactivate DBM
+  RCtl -> RDAO : findAll(conn)
+  activate RDAO
+  RDAO --> RCtl : reports
+  deactivate RDAO
+  RCtl --> Server : reports
+  deactivate RCtl
+else any other role
+  Server -> DBM : getConnection()
+  activate DBM
+  DBM --> Server : conn
+  deactivate DBM
+  Server -> LOG : append(conn, rejectedEntry)
+  activate LOG
+  deactivate LOG
+end
+
+Server --> Client : response
+deactivate Server
+Client --> ACC : response
+deactivate Client
+ACC --> UI : reports
+deactivate ACC
+
+loop for each month the Administrator selects
+  Admin -> UI : onReportSelected(reportId)
+  UI -> UI : displayReport(report)
+end
+deactivate UI
+
+== Administrator generates the report on demand for a selected past month ==
+
+Admin -> UI : onGenerateSlaReportClicked(month)
+activate UI
+UI -> ACC : generateSlaReport(month)
+activate ACC
+ACC -> Client : sendAndWait(GENERATE_SLA_REPORT, month)
+activate Client
+Client -> Server : handleMessageFromClient(msg, client)
+activate Server
+Server -> Auth : verifyRole(user, SYSTEM_ADMINISTRATOR)
+activate Auth
+Auth --> Server : isAdmin
+deactivate Auth
+Server -> RCtl : generateSlaReport(month, user)
+activate RCtl
+RCtl -> RCtl : isCompletedPastMonth(month)
+activate RCtl
+deactivate RCtl
+
+alt month is a completed past month
+  RCtl -> Gen : generate(month)
+  activate Gen
+  note right of Gen : same collectData() / buildReport() steps as the automatic run
+  Gen --> RCtl : report
+  deactivate Gen
+  RCtl -> DBM : getConnection()
+  activate DBM
+  DBM --> RCtl : conn
+  deactivate DBM
+  RCtl -> RDAO : save(conn, report)
+  activate RDAO
+  deactivate RDAO
+  RCtl -> LOG : append(conn, entry)
+  activate LOG
+  deactivate LOG
+else current or future month
+  note right of RCtl : request rejected, no report stored (FR-17)
+end
+
+RCtl --> Server : result
+deactivate RCtl
+Server --> Client : response
+deactivate Server
+Client --> ACC : response
+deactivate Client
+ACC --> UI : result
+deactivate ACC
+
+alt report generated
+  UI -> UI : displayReport(report)
+else month rejected
+  UI -> UI : showError("Reports can be generated only for completed months.")
+end
+deactivate UI
+@enduml
