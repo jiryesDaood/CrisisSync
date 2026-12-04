@@ -1,0 +1,35 @@
+@startuml
+title Activity 2 - Generate and View SLA Compliance Report
+
+|System Administrator (Actor)|
+start
+:Open "Reports" and choose "Generate SLA Compliance Report";
+:Select month and choose "Generate";
+
+|ReportControl (System Controller)|
+if (Month is a completed past month?) then ([no])
+  :Display "Reports can be generated only for completed months.";
+  stop
+else ([yes])
+endif
+:Select qualifying incidents (status Closed, closed in the month, at least one Completed task);
+:Compute for each incident the time from opening to its last Completed task;
+repeat
+  :Take next incident type;
+  if (Qualifying incidents of this type?) then ([yes])
+    :Compute count and mean time (hh:mm);
+  else ([no])
+    :Set count 0 and mean "N/A";
+  endif
+repeat while (More incident types?) is ([yes]) not ([no])
+fork
+  :Store report with month and generation timestamp;
+fork again
+  :Write report generation to audit log;
+end fork
+:Display report table (one row per incident type);
+
+|System Administrator (Actor)|
+:View SLA Compliance Report;
+stop
+@enduml

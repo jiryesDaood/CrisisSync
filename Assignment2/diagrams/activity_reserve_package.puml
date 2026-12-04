@@ -1,0 +1,73 @@
+@startuml
+title Activity 1 - Reserve Resource Package for a Task
+
+|Dispatcher (Actor)|
+start
+:Select Ready task and choose "Reserve Manually";
+
+|ReservationControl (System Controller)|
+:Display package requirements and Available resources;
+if (Enough Available resources for every package item?) then ([no])
+  :Mark unfillable package item and disable confirmation;
+  stop
+else ([yes])
+endif
+
+|Dispatcher (Actor)|
+:Select one resource per package item;
+:Confirm reservation;
+
+|ReservationControl (System Controller)|
+:Begin transaction;
+:Lock incident, task and selected resources in ascending ID order (SELECT ... FOR UPDATE, wait at most 5 s);
+:Verify task is still Ready and every selected resource is Available;
+if (All locks obtained and all checks passed?) then ([no])
+  if (Failure reason?) then ([lock wait exceeded 5 s])
+    :Prepare "could not be completed in time" message;
+  elseif () then ([task not Ready])
+    :Prepare "Task is no longer Ready" message;
+  else ([resource not Available])
+    :Prepare list of unavailable resources;
+  endif
+  :Roll back transaction;
+  :Write failed attempt to audit log;
+  :Display reason and refresh status screen;
+  stop
+else ([yes])
+endif
+:Set selected resources to Reserved and open assignment records;
+:Set task to Active;
+:Write reservation to audit log;
+:Commit transaction;
+fork
+  :Push new task and resource states to all connected workstations;
+fork again
+  :Display "Package reserved - task is Active";
+end fork
+
+|Field Commander (Actor)|
+:Carry out the task in the field;
+:Select "Report Completion" and confirm;
+
+|TaskControl (System Controller)|
+:Begin transaction and lock incident and task;
+if (User is assigned Field Commander, task is Active and no package item is missing?) then ([no])
+  :Roll back transaction;
+  :Display rejection reason;
+  stop
+else ([yes])
+endif
+:Set task to Completed with completion timestamp;
+fork
+  :Release resources (set Available and close assignment records);
+fork again
+  :Set dependent tasks whose prerequisites are all Completed to Ready;
+end fork
+:Write completion and state transitions to audit log;
+:Commit transaction;
+:Push changes to all connected workstations;
+
+|Field Commander (Actor)|
+:View "Task completed";
+stop
+@enduml
