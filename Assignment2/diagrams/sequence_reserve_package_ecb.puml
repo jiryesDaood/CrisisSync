@@ -2,14 +2,21 @@
 title Sequence 1 - Reserve Resource Package (incl. Race Condition), Cancel Task, Report Completion
 
 actor "disp : Dispatcher" as Disp
+actor "disp2 : Dispatcher" as Disp2
 actor "fc : Field Commander" as FC
 boundary "ui : IncidentStatusScreen" as UI
+boundary "ui2 : IncidentStatusScreen" as UI2
+boundary "otherUi : IncidentStatusScreen" as OtherUi
 control "rcc : ReservationClientControl" as RCC
+control "rcc2 : ReservationClientControl" as RCC2
 control "icc : IncidentClientControl" as ICC
 control "fcc : FieldClientControl" as FCC
+control "otherIcc : IncidentClientControl" as OtherIcc
 control "client : CrisisSyncClient" as Client
+control "client2 : CrisisSyncClient" as Client2
 control "otherClients : CrisisSyncClient" as Others
 control "server : CrisisSyncServer" as Server
+control "auth : AuthControl" as Auth
 control "rc : ReservationControl" as RC
 control "tc : TaskControl" as TC
 control "dbm : DatabaseConnectionManager" as DBM
@@ -18,10 +25,15 @@ control "taskDao : TaskDAO" as TDAO
 control "resourceDao : ResourceDAO" as RDAO
 control "assignmentDao : AssignmentDAO" as ADAO
 control "auditDao : AuditLogDAO" as LOG
-participant "conn : Connection" as Conn
+control "tx : TransactionContext" as Tx
 entity "result : ReservationResult" as Res
 
-alt Dispatcher reserves a package for a Ready task
+note over Disp, UI
+  Before this diagram the Dispatcher chose "Reserve Manually" and the
+  screen showed the Available resources (UC-23 steps 1-4, 2a; Activity 1).
+end note
+
+alt Dispatcher reserves a package for a Ready task (UC-23 with UC-25, UC-26)
 
   Disp -> UI : onReserveManuallyClicked(taskId, resourceIds)
   activate UI
@@ -31,88 +43,184 @@ alt Dispatcher reserves a package for a Ready task
   activate Client
   Client -> Server : handleMessageFromClient(msg, client)
   activate Server
-  Server -> RC : reservePackage(taskId, resourceIds, user)
-  activate RC
-  RC -> RC : reserveAtomically(taskId, READY, resourceIds, 5)
-  activate RC
-  RC -> DBM : getConnection()
-  activate DBM
-  DBM --> RC : conn
-  deactivate DBM
-  RC -> Conn : setAutoCommit(false)
-  activate Conn
-  deactivate Conn
-  RC -> TDAO : findIncidentId(conn, taskId)
-  activate TDAO
-  TDAO --> RC : incidentId
-  deactivate TDAO
-  RC -> IDAO : lockIncident(conn, incidentId)
-  activate IDAO
-  IDAO --> RC : incident
-  deactivate IDAO
-  RC -> TDAO : lockTask(conn, taskId)
-  activate TDAO
-  TDAO --> RC : task
-  deactivate TDAO
-  RC -> RDAO : lockResources(conn, resourceIds)
-  activate RDAO
-  note right of RDAO
-    SELECT ... FOR UPDATE in ascending ID order,
-    lock wait at most 5 s (D-02, D-03)
+  note right of Server
+    Each request runs in its own OCSF connection thread.
+    user = the session user of this connection (set at login).
   end note
-  RDAO --> RC : resources
-  deactivate RDAO
+  Server -> Auth : verifyRole(user, DISPATCHER)
+  activate Auth
+  Auth --> Server : isDispatcher
+  deactivate Auth
 
-  alt (a) task is Ready and all resources are Available - this transaction wins the locks
-    loop for each selected resource
-      RC -> RDAO : setStatus(conn, resourceId, true)
-      activate RDAO
-      deactivate RDAO
-      RC -> ADAO : open(conn, itemId, resourceId)
-      activate ADAO
-      deactivate ADAO
-    end
-    RC -> TDAO : updateState(conn, taskId, ACTIVE)
-    activate TDAO
-    deactivate TDAO
-    RC -> LOG : append(conn, entry)
+  alt user is not a Dispatcher (UC-23 5a, NFR-06)
+    Server -> DBM : openContext()
+    activate DBM
+    DBM --> Server : tx
+    deactivate DBM
+    Server -> LOG : append(tx, rejectedEntry)
     activate LOG
     deactivate LOG
-    RC -> Conn : commit()
-    activate Conn
-    deactivate Conn
-    RC -> Server : broadcastUpdate(INCIDENT_UPDATED, incident)
-    activate Server
-    Server -> Server : sendToAllClients(msg)
-    activate Server
-    Server ->> Others : handleMessageFromServer(msg)
-    deactivate Server
-    deactivate Server
-
-  else (b) race condition - a concurrent request reserved a selected resource first
-    note right of RC
-      disp2 sent a request for the same resource at the same moment.
-      Its transaction locked the row first and committed, so
-      lockResources() waited for it and now reads status RESERVED.
+    create Res
+    Server --> Res : <<create>> ReservationResult(NOT_AUTHORIZED, unavailableIds, message)
+    note right of Server
+      Nothing is reserved (unavailableIds is empty).
+      Message "Only a Dispatcher can reserve resources."
     end note
-    RC -> Conn : rollback()
-    activate Conn
-    deactivate Conn
-    RC -> LOG : append(conn, failedEntry)
-    activate LOG
-    deactivate LOG
-    RC -> Conn : commit()
-    activate Conn
-    deactivate Conn
+
+  else user is a Dispatcher
+    Server -> RC : reservePackage(taskId, resourceIds, user)
+    activate RC
+    RC -> RC : reserveAtomically(taskId, READY, resourceIds, 5)
+    activate RC
+    RC -> DBM : openContext()
+    activate DBM
+    DBM --> RC : tx
+    deactivate DBM
+    RC -> Tx : begin()
+    activate Tx
+    deactivate Tx
+    RC -> TDAO : findIncidentId(tx, taskId)
+    activate TDAO
+    TDAO --> RC : incidentId
+    deactivate TDAO
+    RC -> IDAO : lockIncident(tx, incidentId)
+    activate IDAO
+    IDAO --> RC : incident
+    deactivate IDAO
+    RC -> TDAO : lockTask(tx, taskId)
+    activate TDAO
+    TDAO --> RC : task
+    deactivate TDAO
+
+    alt (a) task is Ready, the selection matches the package and this transaction locks all selected resources while they are Available
+      RC -> RDAO : lockResources(tx, resourceIds)
+      activate RDAO
+      note right of RDAO
+        SELECT ... FOR UPDATE in ascending ID order,
+        lock wait at most 5 s (D-02, D-03)
+      end note
+      RDAO --> RC : resources
+      deactivate RDAO
+      loop for each selected resource
+        RC -> RDAO : setStatus(tx, resourceId, true)
+        activate RDAO
+        deactivate RDAO
+        RC -> ADAO : open(tx, itemId, resourceId)
+        activate ADAO
+        deactivate ADAO
+        RC -> LOG : append(tx, reservationEntry)
+        activate LOG
+        deactivate LOG
+      end
+      RC -> TDAO : updateState(tx, taskId, ACTIVE)
+      activate TDAO
+      deactivate TDAO
+      RC -> LOG : append(tx, stateEntry)
+      activate LOG
+      deactivate LOG
+      RC -> Tx : commit()
+      activate Tx
+      deactivate Tx
+      RC -> Server : broadcastUpdate(INCIDENT_UPDATED, incident)
+      activate Server
+      Server -> Server : sendToAllClients(msg)
+      activate Server
+      Server ->> Others : handleMessageFromServer(msg)
+      deactivate Server
+      deactivate Server
+      activate Others
+      Others ->> OtherIcc : onIncidentUpdated(incident)
+      activate OtherIcc
+      note right of OtherIcc
+        Push handler registered with
+        onPush(INCIDENT_UPDATED, ...); the screen is a
+        registered IncidentUpdateListener (Observer).
+        The same push reaches all screens in (b), (c), (d).
+      end note
+      OtherIcc -> OtherUi : incidentUpdated(incident)
+      activate OtherUi
+      OtherUi -> OtherUi : refresh(incident)
+      deactivate OtherUi
+      deactivate OtherIcc
+      deactivate Others
+
+    else (b) race: disp2 confirmed a package for a task of another incident with the same resource at the same moment and its transaction locked that resource first (UC-23 6a, UC-26, TEST-02)
+      Disp2 -> UI2 : onReserveManuallyClicked(taskId2, resourceIds2)
+      activate UI2
+      UI2 -> RCC2 : reservePackage(taskId2, resourceIds2)
+      activate RCC2
+      RCC2 -> Client2 : sendAndWait(RESERVE_PACKAGE, reservationRequest2)
+      activate Client2
+      Client2 -> Server : handleMessageFromClient(msg2, client2)
+      activate Server
+      Server -> RC : reservePackage(taskId2, resourceIds2, user2)
+      activate RC
+      note right of RC
+        client2's request, in its own connection thread and
+        transaction: role check, locks, reservation, commit
+        and broadcast exactly as in (a). It wins the race.
+        Its task belongs to another incident; requests on the
+        same incident are serialised by the incident lock
+        (FR-11, TEST-14).
+      end note
+      RC --> Server : result2
+      deactivate RC
+      Server --> Client2 : response(result2)
+      deactivate Server
+      Client2 --> RCC2 : response
+      deactivate Client2
+      RCC2 --> UI2 : result2
+      deactivate RCC2
+      UI2 -> UI2 : showSuccess("Package reserved - task is Active")
+      deactivate UI2
+
+      RC -> RDAO : lockResources(tx, resourceIds)
+      activate RDAO
+      note right of RDAO
+        This request waited on SELECT ... FOR UPDATE while
+        client2's transaction held the row lock. After that
+        commit it reads the resource as RESERVED.
+      end note
+      RDAO --> RC : resources
+      deactivate RDAO
+      RC -> Tx : rollback()
+      activate Tx
+      deactivate Tx
+      RC -> LOG : append(tx, failedEntry)
+      activate LOG
+      deactivate LOG
+      RC -> Tx : commit()
+      activate Tx
+      deactivate Tx
+      note right of RC
+        Nothing of this package is reserved; the task stays Ready.
+        Outcome UNAVAILABLE with one line per unavailable resource.
+      end note
+
+    else task no longer Ready (UC-23 6b), selection does not match the package (5b) or lock wait exceeded 5 s (6c)
+      RC -> Tx : rollback()
+      activate Tx
+      deactivate Tx
+      RC -> LOG : append(tx, failedEntry)
+      activate LOG
+      deactivate LOG
+      RC -> Tx : commit()
+      activate Tx
+      deactivate Tx
+      note right of RC
+        Outcome TASK_CHANGED, INVALID_SELECTION or TIMEOUT;
+        nothing is reserved and the task keeps its state.
+      end note
+    end
+
+    create Res
+    RC --> Res : <<create>> ReservationResult(outcome, unavailableIds, message)
+    RC --> RC : result
+    deactivate RC
+    RC --> Server : result
+    deactivate RC
   end
 
-  create Res
-  RC --> Res : <<create>> ReservationResult(outcome, unavailableIds, message)
-
-  RC --> RC : result
-  deactivate RC
-  RC --> Server : result
-  deactivate RC
   Server --> Client : response(result)
   deactivate Server
   Client --> RCC : response
@@ -122,101 +230,180 @@ alt Dispatcher reserves a package for a Ready task
 
   alt result is SUCCESS
     UI -> UI : showSuccess("Package reserved - task is Active")
-  else result is UNAVAILABLE
+  else result is NOT_AUTHORIZED or INVALID_SELECTION
+    UI -> UI : showError(message)
+  else result is UNAVAILABLE, TASK_CHANGED or TIMEOUT
     UI -> UI : showConflictAlert(message)
     UI -> UI : refresh(incident)
   end
   deactivate UI
 
-else (c) Dispatcher cancels a task
+else (c) Dispatcher cancels a task (UC-19 with UC-20, UC-21)
 
   Disp -> UI : onCancelTaskClicked(taskId)
   activate UI
-  UI -> ICC : cancelTask(taskId, confirmedDependentCount)
+  UI -> ICC : previewCancellation(taskId)
   activate ICC
-  ICC -> Client : sendAndWait(CANCEL_TASK, cancelTaskRequest)
+  ICC -> Client : sendAndWait(PREVIEW_CANCEL_TASK, taskId)
   activate Client
   Client -> Server : handleMessageFromClient(msg, client)
   activate Server
-  Server -> TC : cancelTask(taskId, confirmedDependentCount, user)
+  note right of Server : same Dispatcher role check (verifyRole) as for the reservation
+  Server -> TC : previewCancellation(taskId, user)
   activate TC
-  TC -> DBM : getConnection()
+  TC -> DBM : openContext()
   activate DBM
-  DBM --> TC : conn
+  DBM --> TC : tx
   deactivate DBM
-  TC -> Conn : setAutoCommit(false)
-  activate Conn
-  deactivate Conn
-  TC -> TDAO : findIncidentId(conn, taskId)
-  activate TDAO
-  TDAO --> TC : incidentId
-  deactivate TDAO
-  TC -> IDAO : lockIncident(conn, incidentId)
-  activate IDAO
-  IDAO --> TC : incident
-  deactivate IDAO
-  TC -> TDAO : lockTask(conn, taskId)
+  TC -> TDAO : findById(tx, taskId)
   activate TDAO
   TDAO --> TC : task
   deactivate TDAO
-  TC -> TDAO : findDependents(conn, taskId)
+  TC -> TDAO : findAllDependents(tx, taskId)
   activate TDAO
+  note right of TDAO
+    All non-final tasks that depend on the task
+    directly or indirectly (preview only, no lock)
+  end note
   TDAO --> TC : dependents
   deactivate TDAO
-
-  alt task is not final and the dependent count equals confirmedDependentCount
-    loop for the task and each non-final dependent task
-      TC -> TDAO : updateState(conn, id, CANCELLED)
-      activate TDAO
-      deactivate TDAO
-      TC -> TC : releaseTaskResources(conn, id)
-      activate TC
-      TC -> RDAO : findReservedForTask(conn, id)
-      activate RDAO
-      RDAO --> TC : resources
-      deactivate RDAO
-      loop for each reserved resource
-        TC -> RDAO : setStatus(conn, resourceId, false)
-        activate RDAO
-        deactivate RDAO
-        TC -> ADAO : close(conn, resourceId, now)
-        activate ADAO
-        deactivate ADAO
-      end
-      deactivate TC
-    end
-    TC -> LOG : append(conn, entry)
-    activate LOG
-    deactivate LOG
-    TC -> Conn : commit()
-    activate Conn
-    deactivate Conn
-    TC -> Server : broadcastUpdate(INCIDENT_UPDATED, incident)
-    activate Server
-    Server -> Server : sendToAllClients(msg)
-    activate Server
-    Server ->> Others : handleMessageFromServer(msg)
-    deactivate Server
-    deactivate Server
-  else task already final, or dependents changed since the preview
-    TC -> Conn : rollback()
-    activate Conn
-    deactivate Conn
-  end
-
-  TC --> Server : done
+  TC --> Server : dependents
   deactivate TC
-  Server --> Client : response
+  Server --> Client : response(dependents)
   deactivate Server
   Client --> ICC : response
   deactivate Client
-  ICC --> UI : done
+  ICC --> UI : dependents
   deactivate ICC
-  UI -> UI : refresh(incident)
+
+  alt task is not in a final state
+    UI -> UI : showCancelConfirmation(taskId, dependents)
+
+    alt Dispatcher confirms (UC-19 step 5, UC-20 step 2)
+      Disp -> UI : onCancelConfirmed(taskId, confirmedDependentIds)
+      activate UI
+      UI -> ICC : cancelTask(taskId, confirmedDependentIds)
+      activate ICC
+      ICC -> Client : sendAndWait(CANCEL_TASK, cancelTaskRequest)
+      activate Client
+      Client -> Server : handleMessageFromClient(msg, client)
+      activate Server
+      Server -> TC : cancelTask(taskId, confirmedDependentIds, user)
+      activate TC
+      TC -> DBM : openContext()
+      activate DBM
+      DBM --> TC : tx
+      deactivate DBM
+      TC -> Tx : begin()
+      activate Tx
+      deactivate Tx
+      TC -> TDAO : findIncidentId(tx, taskId)
+      activate TDAO
+      TDAO --> TC : incidentId
+      deactivate TDAO
+      TC -> IDAO : lockIncident(tx, incidentId)
+      activate IDAO
+      IDAO --> TC : incident
+      deactivate IDAO
+      TC -> TDAO : lockTask(tx, taskId)
+      activate TDAO
+      TDAO --> TC : task
+      deactivate TDAO
+      TC -> TDAO : findAllDependents(tx, taskId)
+      activate TDAO
+      note right of TDAO
+        Recomputed inside the transaction; the incident lock
+        serialises all operations on this incident (D-02)
+      end note
+      TDAO --> TC : dependents
+      deactivate TDAO
+
+      alt task is still not final and the recomputed dependents equal confirmedDependentIds
+        loop for the task and each dependent task
+          TC -> TDAO : updateState(tx, id, CANCELLED)
+          activate TDAO
+          deactivate TDAO
+        end
+        loop for the task and each dependent task
+          TC -> TC : releaseTaskResources(tx, id)
+          activate TC
+          TC -> RDAO : findReservedForTask(tx, id)
+          activate RDAO
+          RDAO --> TC : resources
+          deactivate RDAO
+          TC -> RDAO : lockResources(tx, resourceIds)
+          activate RDAO
+          note right of RDAO : after the task records, in ascending ID order (D-02)
+          RDAO --> TC : resources
+          deactivate RDAO
+          loop for each reserved resource
+            TC -> RDAO : setStatus(tx, resourceId, false)
+            activate RDAO
+            deactivate RDAO
+            TC -> ADAO : close(tx, resourceId, now)
+            activate ADAO
+            deactivate ADAO
+          end
+          deactivate TC
+        end
+        TC -> LOG : append(tx, entry)
+        activate LOG
+        deactivate LOG
+        TC -> Tx : commit()
+        activate Tx
+        deactivate Tx
+        TC -> Server : broadcastUpdate(INCIDENT_UPDATED, incident)
+        activate Server
+        Server -> Server : sendToAllClients(msg)
+        activate Server
+        Server ->> Others : handleMessageFromServer(msg)
+        deactivate Server
+        deactivate Server
+        note right of Others : reaches the other screens as in (a)
+      else task reached a final state (UC-19 6a) or the dependents changed since the preview (UC-19 6b, UC-20)
+        TC -> Tx : rollback()
+        activate Tx
+        deactivate Tx
+        note right of TC
+          Nothing is cancelled. Message "The task is already Completed
+          or Cancelled." or "Task <name> now has M dependent tasks.
+          Nothing was cancelled." (a new preview is needed)
+        end note
+      end
+
+      TC --> Server : result
+      deactivate TC
+      Server --> Client : response(result)
+      deactivate Server
+      Client --> ICC : response
+      deactivate Client
+      ICC --> UI : result
+      deactivate ICC
+
+      alt result is successful
+        UI -> UI : refresh(incident)
+      else cancellation rejected
+        UI -> UI : showError(message)
+        UI -> UI : refresh(incident)
+      end
+      deactivate UI
+
+    else Dispatcher declines (UC-19 5a, UC-20 2a)
+      note over UI : no request is sent; nothing changes
+    end
+
+  else task already Completed or Cancelled (UC-19 2a)
+    UI -> UI : showError("The task is already Completed or Cancelled.")
+  end
   deactivate UI
 
-else (d) Field Commander reports completion and resources are released
+else (d) Field Commander reports completion and the resources are released (UC-29 with UC-21, UC-30)
 
+  note over FC, UI
+    (d) runs on the Field Commander's workstation: ui, fcc and client are
+    that workstation's objects. The confirmation dialog (UC-29 steps 2-3,
+    3a) comes before this call.
+  end note
   FC -> UI : onReportCompletionClicked(taskId)
   activate UI
   UI -> FCC : reportCompletion(taskId)
@@ -227,63 +414,71 @@ else (d) Field Commander reports completion and resources are released
   activate Server
   Server -> TC : reportCompletion(taskId, user)
   activate TC
-  TC -> DBM : getConnection()
+  TC -> DBM : openContext()
   activate DBM
-  DBM --> TC : conn
+  DBM --> TC : tx
   deactivate DBM
-  TC -> Conn : setAutoCommit(false)
-  activate Conn
-  deactivate Conn
-  TC -> TDAO : findIncidentId(conn, taskId)
+  TC -> Tx : begin()
+  activate Tx
+  deactivate Tx
+  TC -> TDAO : findIncidentId(tx, taskId)
   activate TDAO
   TDAO --> TC : incidentId
   deactivate TDAO
-  TC -> IDAO : lockIncident(conn, incidentId)
+  TC -> IDAO : lockIncident(tx, incidentId)
   activate IDAO
   IDAO --> TC : incident
   deactivate IDAO
-  TC -> TDAO : lockTask(conn, taskId)
+  TC -> TDAO : lockTask(tx, taskId)
   activate TDAO
   TDAO --> TC : task
   deactivate TDAO
 
   alt user is the assigned Field Commander, task is Active and no package item is missing
-    TC -> TDAO : updateState(conn, taskId, COMPLETED)
+    TC -> TDAO : updateState(tx, taskId, COMPLETED)
     activate TDAO
     deactivate TDAO
-    TC -> TC : releaseTaskResources(conn, taskId)
-    activate TC
-    TC -> RDAO : findReservedForTask(conn, taskId)
-    activate RDAO
-    RDAO --> TC : resources
-    deactivate RDAO
-    loop for each reserved resource
-      TC -> RDAO : setStatus(conn, resourceId, false)
-      activate RDAO
-      deactivate RDAO
-      TC -> ADAO : close(conn, resourceId, now)
-      activate ADAO
-      deactivate ADAO
-    end
-    deactivate TC
-    TC -> TDAO : findDependents(conn, taskId)
+    TC -> TDAO : findDependents(tx, taskId)
     activate TDAO
     TDAO --> TC : dependents
     deactivate TDAO
-    TC -> TC : updateTaskReadiness(conn, dependentIds)
+    TC -> TC : updateTaskReadiness(tx, dependentIds)
     activate TC
     loop for each Blocked dependent whose prerequisites are all Completed
-      TC -> TDAO : updateState(conn, id, READY)
+      TC -> TDAO : updateState(tx, id, READY)
       activate TDAO
       deactivate TDAO
     end
     deactivate TC
-    TC -> LOG : append(conn, entry)
+    TC -> TC : releaseTaskResources(tx, taskId)
+    activate TC
+    TC -> RDAO : findReservedForTask(tx, taskId)
+    activate RDAO
+    RDAO --> TC : resources
+    deactivate RDAO
+    TC -> RDAO : lockResources(tx, resourceIds)
+    activate RDAO
+    note right of RDAO
+      UC-29 steps 5-7 are one transaction: task records
+      first, then resources in ascending ID order (D-02)
+    end note
+    RDAO --> TC : resources
+    deactivate RDAO
+    loop for each reserved resource
+      TC -> RDAO : setStatus(tx, resourceId, false)
+      activate RDAO
+      deactivate RDAO
+      TC -> ADAO : close(tx, resourceId, now)
+      activate ADAO
+      deactivate ADAO
+    end
+    deactivate TC
+    TC -> LOG : append(tx, entry)
     activate LOG
     deactivate LOG
-    TC -> Conn : commit()
-    activate Conn
-    deactivate Conn
+    TC -> Tx : commit()
+    activate Tx
+    deactivate Tx
     TC -> Server : broadcastUpdate(INCIDENT_UPDATED, incident)
     activate Server
     Server -> Server : sendToAllClients(msg)
@@ -291,21 +486,41 @@ else (d) Field Commander reports completion and resources are released
     Server ->> Others : handleMessageFromServer(msg)
     deactivate Server
     deactivate Server
-  else not the assigned Field Commander, task not Active, or a package item is missing
-    TC -> Conn : rollback()
-    activate Conn
-    deactivate Conn
+    note right of Others : reaches the other screens as in (a)
+  else not the assigned Field Commander (UC-29 4a), task no longer Active (4b) or a package item is missing (4c)
+    TC -> Tx : rollback()
+    activate Tx
+    deactivate Tx
+    opt not the assigned Field Commander (4a, NFR-06)
+      TC -> LOG : append(tx, rejectedEntry)
+      activate LOG
+      deactivate LOG
+      TC -> Tx : commit()
+      activate Tx
+      deactivate Tx
+    end
+    note right of TC
+      Task stays Active, resources stay Reserved. Message:
+      "Only the assigned Field Commander can complete this task." (4a),
+      "The task is already <state>." (4b) or "Task <name> cannot be
+      completed: the <item> item has no resource. ..." (4c)
+    end note
   end
 
-  TC --> Server : done
+  TC --> Server : result
   deactivate TC
-  Server --> Client : response
+  Server --> Client : response(result)
   deactivate Server
   Client --> FCC : response
   deactivate Client
-  FCC --> UI : done
+  FCC --> UI : result
   deactivate FCC
-  UI -> UI : showSuccess("Task completed")
+
+  alt result is successful
+    UI -> UI : showSuccess("Task completed")
+  else completion rejected
+    UI -> UI : showError(message)
+  end
   deactivate UI
 end
 @enduml

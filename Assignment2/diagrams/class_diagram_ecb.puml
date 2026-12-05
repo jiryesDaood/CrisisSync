@@ -1,13 +1,14 @@
 @startuml
-!pragma layout smetana
+' Layout: Graphviz (dot) is needed for the package frames below.
+' Course notation: the only arrowhead is generalization (<|--), also used for
+' "implements" of the listener interfaces; all other relations are plain lines.
 scale 4096 width
 title CrisisSync - ECB Class Diagram
 
 ' =====================================================================
-' Infrastructure: OCSF (course framework), JavaFX, JDBC
+' Infrastructure packages (reused unchanged): braude-ocsf-plus, JavaFX, JDBC
 ' =====================================================================
-' package ocsf (grouped with "together": Smetana crashes on package clusters)
-together {
+package "braude-ocsf-plus" as ocsf {
   abstract class AbstractServer {
     + listen(): void
     + sendToAllClients(msg: Object): void
@@ -31,15 +32,15 @@ together {
     # connectionException(exception: Exception): void
   }
   abstract class EnhancedServer {
-    # registerHandler(action: Action, handler: RequestHandler): void
+    # registerHandler(action: Enum<?>, handler: RequestHandler): void
     # onClientConnected(clientId: String, client: ConnectionToClient): void
     # onClientDisconnected(clientId: String, client: ConnectionToClient, reason: String): void
   }
   class EnhancedClient {
     + connect(): void
     + disconnect(): void
-    + sendRequest(action: Action, payload: Serializable): CompletableFuture<MessageEnvelope>
-    + onPush(action: Action, listener: Consumer<MessageEnvelope>): void
+    + sendRequest(action: Enum<?>, payload: Serializable): CompletableFuture<MessageEnvelope>
+    + onPush(action: Enum<?>, listener: Consumer<MessageEnvelope>): void
   }
   class MessageEnvelope {
     - action: String
@@ -50,17 +51,18 @@ together {
     + isPush(): boolean
     + isOk(): boolean
   }
+  interface RequestHandler {
+    + handle(request: MessageEnvelope, client: ConnectionToClient): MessageEnvelope
+  }
 }
 
-' package javafx (grouped with "together": Smetana crashes on package clusters)
-together {
+package javafx {
   abstract class Application {
     + start(stage: Stage): void
   }
 }
 
-' package jdbc (grouped with "together": Smetana crashes on package clusters)
-together {
+package jdbc {
   class Connection {
     + prepareStatement(sql: String): PreparedStatement
     + setAutoCommit(autoCommit: boolean): void
@@ -72,6 +74,8 @@ together {
 AbstractServer <|-- EnhancedServer
 AbstractClient <|-- EnhancedClient
 AbstractServer "1" -- "0..*" ConnectionToClient : manages
+EnhancedServer "1" -- "0..*" RequestHandler : dispatches requests to
+EnhancedClient "1" -- "0..*" MessageEnvelope : exchanges
 
 ' =====================================================================
 ' common.entity - Enumerations
@@ -150,6 +154,8 @@ enum ReservationOutcome {
   TIMEOUT
   NO_ALTERNATIVE
   LOST_TO_CONTENTION
+  NOT_AUTHORIZED
+  INVALID_SELECTION
 }
 enum ConnectionStatus {
   CONNECTED
@@ -164,6 +170,7 @@ enum Action {
   ASSIGN_REPLACEMENT
   CONFIRM_ITEM_NOT_NEEDED
   REPORT_COMPLETION
+  PREVIEW_CANCEL_TASK
   CANCEL_TASK
   GENERATE_SLA_REPORT
   GET_STORED_REPORTS
@@ -211,7 +218,6 @@ class CrewMember <<entity>> {
 class Equipment <<entity>> {
   - equipmentType: EquipmentType
   - status: EquipmentStatus
-  - currentStationId: int
   - engineHours: int
   - lastStatusUpdate: LocalDateTime
   + isAvailable(): boolean
@@ -290,11 +296,14 @@ abstract class ManagementReport <<entity>> {
   - generatedAt: LocalDateTime
 }
 class SlaComplianceReport <<entity>> {
+  + SlaComplianceReport(month: YearMonth)
+  + addRow(row: SlaReportRow): void
 }
 class SlaReportRow <<entity>> {
   - incidentType: IncidentType
   - incidentCount: int
   - meanTimeToCompletion: Duration
+  + SlaReportRow(incidentType: IncidentType, incidentCount: int, meanTimeToCompletion: Duration)
   + formatMean(): String
 }
 class UtilizationReport <<entity>> {
@@ -307,6 +316,11 @@ class ReservationResult <<entity>> {
   - outcome: ReservationOutcome
   - unavailableResourceIds: List<Integer>
   - message: String
+  + ReservationResult(outcome: ReservationOutcome, unavailableResourceIds: List<Integer>, message: String)
+}
+class OperationResult <<entity>> {
+  - success: boolean
+  - message: String
 }
 class ReservationRequest <<entity>> {
   - taskId: int
@@ -314,7 +328,7 @@ class ReservationRequest <<entity>> {
 }
 class CancelTaskRequest <<entity>> {
   - taskId: int
-  - confirmedDependentCount: int
+  - confirmedDependentIds: List<Integer>
 }
 class EquipmentUpdateRequest <<entity>> {
   - equipmentId: int
@@ -340,14 +354,14 @@ Equipment "0..*" -- "1" Station : is stationed at
 Station "1" -- "1" Location : is located at
 Incident "0..*" -- "1" Location : occurs at
 Incident "1" *-- "0..*" Task : contains
-Task "0..*" -- "0..*" Task : prerequisite / dependent
+Task "prerequisite 0..*" -- "dependent 0..*" Task : must be completed before
 Task "1" *-- "1..*" PackageItem : requires
 PackageItem "1" -- "0..*" Assignment : is filled by
 Resource "1" -- "0..*" Assignment : is assigned through
 Incident "1" *-- "0..*" ConsumableUsage : consumes
 Incident "1" *-- "0..1" CostSummary : is charged by
 Incident "1" *-- "0..1" Settlement : is settled by
-User "1" -- "0..*" AuditLogEntry : performs
+User "0..1" -- "0..*" AuditLogEntry : performs
 Incident "0..1" -- "0..*" AuditLogEntry : is recorded in
 SlaComplianceReport "1" *-- "5" SlaReportRow : contains
 UtilizationReport "1" *-- "1..*" UtilizationRow : contains
@@ -367,12 +381,17 @@ class IncidentStatusScreen <<boundary>> {
   + onReserveManuallyClicked(taskId: int, resourceIds: List<Integer>): void
   + onAutoAllocateClicked(taskId: int, criterionName: String): void
   + onCancelTaskClicked(taskId: int): void
+  + onCancelConfirmed(taskId: int, confirmedDependentIds: List<Integer>): void
   + onAssignReplacementClicked(itemId: int, resourceId: int): void
   + onNoLongerNeededClicked(itemId: int): void
   + onReportCompletionClicked(taskId: int): void
   + onReportFaultClicked(equipmentId: int, description: String): void
+  + incidentUpdated(incident: Incident): void
+  + replacementRequired(taskId: int): void
   + refresh(incident: Incident): void
+  + showCancelConfirmation(taskId: int, dependents: List<Task>): void
   + showSuccess(message: String): void
+  + showError(message: String): void
   + showConflictAlert(message: String): void
   + showReplacementAlert(taskId: int): void
 }
@@ -391,6 +410,7 @@ class FieldCrewScreen <<boundary>> {
 class EquipmentTableScreen <<boundary>> {
   + onFilterChanged(statusFilter: EquipmentStatus): void
   + onUpdateClicked(equipmentId: int, newStatus: EquipmentStatus, newStationId: int): void
+  + equipmentUpdated(equipment: Equipment): void
   + refreshRow(equipment: Equipment): void
   + showSuccess(message: String): void
   + showConflictAlert(message: String): void
@@ -414,6 +434,8 @@ class ReportsScreen <<boundary>> {
 
 Application <|-- CrisisSyncClientApp
 CrisisSyncClientApp "1" -- "1" LoginScreen : shows
+IncidentUpdateListener <|-- IncidentStatusScreen
+EquipmentUpdateListener <|-- EquipmentTableScreen
 
 ' =====================================================================
 ' client.control
@@ -432,9 +454,20 @@ class IncidentClientControl <<control>> {
   + openIncident(name: String, type: IncidentType, location: Location): void
   + createTask(incidentId: int, name: String, estimatedDuration: Duration): void
   + modifyPrerequisites(taskId: int, prerequisiteIds: List<Integer>): void
-  + cancelTask(taskId: int, confirmedDependentCount: int): void
+  + previewCancellation(taskId: int): List<Task>
+  + cancelTask(taskId: int, confirmedDependentIds: List<Integer>): OperationResult
   + cancelIncident(incidentId: int): void
   + closeIncident(incidentId: int): void
+  + addListener(listener: IncidentUpdateListener): void
+  + onIncidentUpdated(incident: Incident): void
+  + onReplacementRequired(taskId: int): void
+}
+interface IncidentUpdateListener <<control>> {
+  + incidentUpdated(incident: Incident): void
+  + replacementRequired(taskId: int): void
+}
+interface EquipmentUpdateListener <<control>> {
+  + equipmentUpdated(equipment: Equipment): void
 }
 class ReservationClientControl <<control>> {
   + reservePackage(taskId: int, resourceIds: List<Integer>): ReservationResult
@@ -443,7 +476,7 @@ class ReservationClientControl <<control>> {
   + confirmItemNotNeeded(itemId: int): void
 }
 class FieldClientControl <<control>> {
-  + reportCompletion(taskId: int): void
+  + reportCompletion(taskId: int): OperationResult
   + reportEquipmentFault(equipmentId: int, description: String): void
   + reportShiftStart(ready: boolean, location: Location): void
   + loadMyTask(): Task
@@ -452,6 +485,7 @@ class ResourceClientControl <<control>> {
   + loadEquipment(statusFilter: EquipmentStatus): List<Equipment>
   + updateEquipment(equipmentId: int, newStatus: EquipmentStatus, newStationId: int, expectedVersion: int): void
   + updateCrewAvailability(crewId: int, status: CrewStatus, reason: UnavailabilityReason, until: LocalDate): void
+  + addListener(listener: EquipmentUpdateListener): void
   + onEquipmentUpdated(equipment: Equipment): void
 }
 class AdminClientControl <<control>> {
@@ -481,6 +515,11 @@ ResourceClientControl "0..*" -- "1" CrisisSyncClient : sends requests through
 AdminClientControl "0..*" -- "1" CrisisSyncClient : sends requests through
 ResourceClientControl "1" -- "0..*" Equipment : displays
 ReservationClientControl "1" -- "0..*" ReservationResult : receives
+IncidentClientControl "1" -- "0..*" IncidentUpdateListener : notifies
+ResourceClientControl "1" -- "0..*" EquipmentUpdateListener : notifies
+IncidentClientControl "1" -- "0..*" OperationResult : receives
+FieldClientControl "1" -- "0..*" OperationResult : receives
+ResourceClientControl "1" -- "0..*" EquipmentUpdateRequest : sends
 
 ' =====================================================================
 ' server.boundary
@@ -490,11 +529,10 @@ class CrisisSyncServerApp <<boundary>> {
 }
 class ServerMonitorScreen <<boundary>> {
   + onStartServerClicked(port: int, dbUrl: String, dbUser: String, dbPassword: String): void
+  + clientStatusChanged(info: ClientConnectionInfo): void
+  + eventLogged(line: String): void
   + updateClientRow(info: ClientConnectionInfo): void
   + appendLog(line: String): void
-}
-class ClearingSystemAdapter <<boundary>> {
-  + requestSettlement(incidentId: int, costs: CostSummary): SettlementResponse
 }
 class MockClearingSystemAdapter <<boundary>> {
   - rejectNextRequest: boolean
@@ -508,6 +546,7 @@ class MonthlyReportScheduler <<boundary>> {
 
 Application <|-- CrisisSyncServerApp
 ClearingSystemAdapter <|-- MockClearingSystemAdapter
+ServerEventListener <|-- ServerMonitorScreen
 CrisisSyncServerApp "1" -- "1" ServerMonitorScreen : shows
 
 ' =====================================================================
@@ -520,6 +559,14 @@ class CrisisSyncServer <<control>> {
   # onClientDisconnected(clientId: String, client: ConnectionToClient, reason: String): void
   + broadcastUpdate(action: Action, payload: Serializable): void
   + logEvent(line: String): void
+  + addListener(listener: ServerEventListener): void
+}
+interface ServerEventListener <<control>> {
+  + clientStatusChanged(info: ClientConnectionInfo): void
+  + eventLogged(line: String): void
+}
+abstract class ClearingSystemAdapter <<control>> {
+  + {abstract} requestSettlement(incidentId: int, costs: CostSummary): SettlementResponse
 }
 class AuthControl <<control>> {
   + login(username: String, password: String): User
@@ -535,10 +582,11 @@ class TaskControl <<control>> {
   + createTask(incidentId: int, name: String, estimatedDuration: Duration, prerequisiteIds: List<Integer>, items: List<PackageItem>, user: User): Task
   + modifyPrerequisites(taskId: int, prerequisiteIds: List<Integer>, user: User): void
   + validateDependencyGraph(incidentId: int, taskId: int, prerequisiteIds: List<Integer>): void
-  + cancelTask(taskId: int, confirmedDependentCount: int, user: User): void
-  + reportCompletion(taskId: int, user: User): void
-  + updateTaskReadiness(conn: Connection, candidateTaskIds: List<Integer>): void
-  + releaseTaskResources(conn: Connection, taskId: int): void
+  + previewCancellation(taskId: int, user: User): List<Task>
+  + cancelTask(taskId: int, confirmedDependentIds: List<Integer>, user: User): OperationResult
+  + reportCompletion(taskId: int, user: User): OperationResult
+  + updateTaskReadiness(tx: TransactionContext, candidateTaskIds: List<Integer>): void
+  + releaseTaskResources(tx: TransactionContext, taskId: int): void
 }
 class ReservationControl <<control>> {
   - MANUAL_LOCK_TIMEOUT_SEC: int = 5
@@ -557,7 +605,7 @@ class ResourceControl <<control>> {
   + updateCrewAvailability(crewId: int, status: CrewStatus, reason: UnavailabilityReason, until: LocalDate, user: User): void
   + reportShiftStart(crewId: int, ready: boolean, location: Location): void
   + reportEquipmentFault(equipmentId: int, description: String, user: User): void
-  - releaseLostResource(conn: Connection, resourceId: int, taskId: int): void
+  - releaseLostResource(tx: TransactionContext, resourceId: int, taskId: int): void
 }
 class SettlementControl <<control>> {
   + closeIncident(incidentId: int, user: User): Settlement
@@ -609,6 +657,8 @@ ReportGenerator <|-- UtilizationReportGenerator
 CrisisSyncClient "0..*" -- "1" CrisisSyncServer : communicates with
 ServerMonitorScreen "1" -- "1" CrisisSyncServer : monitors
 CrisisSyncServer "1" -- "0..*" ClientConnectionInfo : tracks
+CrisisSyncServer "1" -- "0..*" ServerEventListener : notifies
+CrisisSyncServer "1" -- "0..*" ReservationResult : rejects with
 CrisisSyncServer "1" -- "1" AuthControl : dispatches to
 CrisisSyncServer "1" -- "1" IncidentControl : dispatches to
 CrisisSyncServer "1" -- "1" TaskControl : dispatches to
@@ -621,7 +671,12 @@ ReservationControl "1" -- "1..*" AllocationCriterion : ranks with
 ReportControl "1" -- "1..*" ReportGenerator : generates with
 SettlementControl "1" -- "1" ClearingSystemAdapter : settles through
 MonthlyReportScheduler "1" -- "1" ReportControl : triggers
+ClearingSystemAdapter "1" -- "0..*" SettlementResponse : returns
 ReservationControl "1" -- "0..*" ReservationResult : produces
+TaskControl "1" -- "0..*" OperationResult : produces
+ResourceControl "1" -- "0..*" EquipmentUpdateRequest : processes
+SlaReportGenerator "1" -- "0..*" SlaComplianceReport : creates
+SlaReportGenerator "1" -- "0..*" SlaReportRow : creates
 ReservationControl "1" -- "0..*" Task : activates
 ReservationControl "1" -- "0..*" Resource : reserves
 TaskControl "1" -- "0..*" Task : manages
@@ -639,55 +694,69 @@ class DatabaseConnectionManager <<control>> {
   - dbUrl: String
   - dbUser: String
   - dbPassword: String
-  + getConnection(): Connection
+  + openContext(): TransactionContext
+}
+class TransactionContext <<control>> {
+  - connection: Connection
+  + begin(): void
+  + commit(): void
+  + rollback(): void
+  + close(): void
 }
 class UserDAO <<control>> {
-  + findByUsername(conn: Connection, username: String): User
-  + save(conn: Connection, user: User): void
+  + findByUsername(tx: TransactionContext, username: String): User
+  + save(tx: TransactionContext, user: User): void
 }
 class IncidentDAO <<control>> {
-  + lockIncident(conn: Connection, incidentId: int): Incident
-  + insert(conn: Connection, incident: Incident): int
-  + updateStatus(conn: Connection, incidentId: int, status: IncidentStatus): void
-  + findQualifyingForSla(conn: Connection, month: YearMonth): List<Incident>
+  + lockIncident(tx: TransactionContext, incidentId: int): Incident
+  + insert(tx: TransactionContext, incident: Incident): int
+  + updateStatus(tx: TransactionContext, incidentId: int, status: IncidentStatus): void
+  + findQualifyingForSla(tx: TransactionContext, month: YearMonth): List<Incident>
 }
 class TaskDAO <<control>> {
-  + findIncidentId(conn: Connection, taskId: int): int
-  + lockTask(conn: Connection, taskId: int): Task
-  + insert(conn: Connection, task: Task): int
-  + updateState(conn: Connection, taskId: int, state: TaskState): void
-  + findDependents(conn: Connection, taskId: int): List<Task>
-  + updatePackageItemState(conn: Connection, itemId: int, state: PackageItemState): void
+  + findIncidentId(tx: TransactionContext, taskId: int): int
+  + findById(tx: TransactionContext, taskId: int): Task
+  + lockTask(tx: TransactionContext, taskId: int): Task
+  + insert(tx: TransactionContext, task: Task): int
+  + updateState(tx: TransactionContext, taskId: int, state: TaskState): void
+  + findDependents(tx: TransactionContext, taskId: int): List<Task>
+  + findAllDependents(tx: TransactionContext, taskId: int): List<Task>
+  + updatePackageItemState(tx: TransactionContext, itemId: int, state: PackageItemState): void
 }
 class ResourceDAO <<control>> {
-  + findEquipment(conn: Connection, statusFilter: EquipmentStatus): List<Equipment>
-  + lockEquipment(conn: Connection, equipmentId: int): Equipment
-  + updateEquipment(conn: Connection, equipmentId: int, status: EquipmentStatus, stationId: int): void
-  + lockResources(conn: Connection, resourceIds: List<Integer>): List<Resource>
-  + findAvailable(conn: Connection, item: PackageItem): List<Resource>
-  + setStatus(conn: Connection, resourceId: int, reserved: boolean): void
-  + findReservedForTask(conn: Connection, taskId: int): List<Resource>
+  + findEquipment(tx: TransactionContext, statusFilter: EquipmentStatus): List<Equipment>
+  + lockEquipment(tx: TransactionContext, equipmentId: int): Equipment
+  + updateEquipment(tx: TransactionContext, equipmentId: int, status: EquipmentStatus, stationId: int): void
+  + lockResources(tx: TransactionContext, resourceIds: List<Integer>): List<Resource>
+  + findAvailable(tx: TransactionContext, item: PackageItem): List<Resource>
+  + setStatus(tx: TransactionContext, resourceId: int, reserved: boolean): void
+  + findReservedForTask(tx: TransactionContext, taskId: int): List<Resource>
 }
 class AssignmentDAO <<control>> {
-  + open(conn: Connection, itemId: int, resourceId: int): void
-  + close(conn: Connection, resourceId: int, endTime: LocalDateTime): void
-  + findForMonth(conn: Connection, month: YearMonth): List<Assignment>
+  + open(tx: TransactionContext, itemId: int, resourceId: int): void
+  + close(tx: TransactionContext, resourceId: int, endTime: LocalDateTime): void
+  + findForMonth(tx: TransactionContext, month: YearMonth): List<Assignment>
 }
 class AuditLogDAO <<control>> {
-  + append(conn: Connection, entry: AuditLogEntry): void
-  + findByIncident(conn: Connection, incidentId: int): List<AuditLogEntry>
+  + append(tx: TransactionContext, entry: AuditLogEntry): void
+  + findByIncident(tx: TransactionContext, incidentId: int): List<AuditLogEntry>
 }
 class ReportDAO <<control>> {
-  + save(conn: Connection, report: ManagementReport): void
-  + exists(conn: Connection, type: ReportType, month: YearMonth): boolean
-  + findAll(conn: Connection): List<ManagementReport>
+  + save(tx: TransactionContext, report: ManagementReport): void
+  + exists(tx: TransactionContext, type: ReportType, month: YearMonth): boolean
+  + findByMonth(tx: TransactionContext, type: ReportType, month: YearMonth): ManagementReport
+  + findAll(tx: TransactionContext): List<ManagementReport>
 }
 class SettlementDAO <<control>> {
-  + saveCostSummary(conn: Connection, incidentId: int, costs: CostSummary): void
-  + saveSettlement(conn: Connection, incidentId: int, settlement: Settlement): void
+  + saveCostSummary(tx: TransactionContext, incidentId: int, costs: CostSummary): void
+  + saveSettlement(tx: TransactionContext, incidentId: int, settlement: Settlement): void
 }
 
 DatabaseConnectionManager "1" -- "0..*" Connection : opens
+DatabaseConnectionManager "1" -- "0..*" TransactionContext : opens
+TransactionContext "1" -- "1" Connection : wraps
+ReservationControl "1" -- "0..*" TransactionContext : controls transaction through
+TaskControl "1" -- "0..*" TransactionContext : controls transaction through
 AuthControl "1" -- "1" UserDAO : reads through
 IncidentControl "1" -- "1" IncidentDAO : persists through
 TaskControl "1" -- "1" TaskDAO : persists through
@@ -701,10 +770,10 @@ ReportControl "1" -- "1" ReportDAO : persists through
 AdministrationControl "1" -- "1" UserDAO : persists through
 CrisisSyncServer "1" -- "1" AuditLogDAO : logs through
 CrisisSyncServer "1" -- "1" DatabaseConnectionManager : uses
-ReservationControl "1" -- "1" DatabaseConnectionManager : obtains connections from
-TaskControl "1" -- "1" DatabaseConnectionManager : obtains connections from
-ReportControl "1" -- "1" DatabaseConnectionManager : obtains connections from
-ReportGenerator "0..*" -- "1" DatabaseConnectionManager : obtains connections from
+ReservationControl "1" -- "1" DatabaseConnectionManager : opens transactions through
+TaskControl "1" -- "1" DatabaseConnectionManager : opens transactions through
+ReportControl "1" -- "1" DatabaseConnectionManager : opens transactions through
+ReportGenerator "0..*" -- "1" DatabaseConnectionManager : opens transactions through
 ReservationControl "1" -- "1" AssignmentDAO : opens assignments through
 ReservationControl "1" -- "1" AuditLogDAO : logs through
 TaskControl "1" -- "1" ResourceDAO : releases through
@@ -731,6 +800,12 @@ N1 .. AllocationCriterion
 note "Template Method pattern: ReportGenerator.generate() fixes the\nsteps; SlaReportGenerator / UtilizationReportGenerator fill them.\nServes the story requirement that a new report needs\nminimal development work (UC-34)." as N2
 N2 .. ReportGenerator
 
-note "Adapter (Mock): MockClearingSystemAdapter simulates the\nNational Clearing and Settlement System, returns a\ntransaction token or a rejection (story note 4)." as N3
+note "Adapter (Mock): ClearingSystemAdapter is the abstract target\n(port owned by server.control, Dependency Inversion);\nMockClearingSystemAdapter\n(package server.boundary) simulates the National Clearing and\nSettlement System and returns a transaction token or a\nrejection (story note 4). A real adapter can replace the mock." as N3
 N3 .. ClearingSystemAdapter
+
+note "Observer: screens implement the listener interfaces and register\nwith their control (addListener). Server pushes (sendToAllClients)\nreach the client controls through EnhancedClient.onPush and are\nforwarded to the listeners; CrisisSyncServer notifies the\nServerMonitorScreen the same way. Controls never depend on\nscreen classes, so packages depend only boundary -> control\n(live update FR-05, NFR-02)." as N4
+N4 .. IncidentUpdateListener
+
+note "OUT_OF_SERVICE = story / A1 status Faulty/In Repair (D-01);\nstored as OutOfService in the prototype Equipment table (A2 p.4)." as N5
+N5 .. EquipmentStatus
 @enduml

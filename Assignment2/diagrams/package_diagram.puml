@@ -1,0 +1,83 @@
+@startuml
+title CrisisSync - Package Diagram (layered, no cycles)
+
+' Client tier
+package "client.boundary" as CB {
+}
+package "client.control" as CC {
+}
+' Shared between client and server
+package "common.protocol" as CP {
+}
+package "common.entity" as CE {
+}
+' Server tier
+package "server.boundary" as SB {
+}
+package "server.control" as SC {
+}
+package "server.dao" as SD {
+}
+' External packages, reused unchanged
+package "braude-ocsf-plus" as OP <<Frame>> {
+}
+package "javafx" as FX <<Frame>> {
+}
+package "jdbc" as DB <<Frame>> {
+}
+
+' --- client ---
+CB ..> CC : <<import>>
+CB ..> FX : <<import>>
+CB ..> CE : <<access>>
+CC ..> OP : <<import>>
+CC ..> CP : <<import>>
+CC ..> CE : <<access>>
+' --- common ---
+CP ..> CE : <<import>>
+' --- server ---
+SB ..> SC : <<import>>
+SB ..> FX : <<import>>
+SB ..> CE : <<access>>
+SC ..> OP : <<import>>
+SC ..> CP : <<import>>
+SC ..> SD : <<import>>
+SC ..> CE : <<access>>
+SD ..> CE : <<import>>
+SD ..> DB : <<import>>
+
+note as NMAP
+  <b>Class -> package (ECB class diagram)</b>
+  client.boundary: CrisisSyncClientApp and the client screens (*Screen)
+  client.control: CrisisSyncClient, *ClientControl, SessionControl,
+     IncidentUpdateListener, EquipmentUpdateListener
+  common.protocol: Action, ReservationRequest, CancelTaskRequest,
+     EquipmentUpdateRequest, ReservationResult, ReservationOutcome, OperationResult
+  common.entity: all other <<entity>> classes and enumerations
+  server.boundary: CrisisSyncServerApp, ServerMonitorScreen,
+     MonthlyReportScheduler, MockClearingSystemAdapter
+  server.control: CrisisSyncServer, ServerEventListener, *Control,
+     AllocationCriterion family, ReportGenerator family,
+     ClearingSystemAdapter (abstract port)
+  server.dao: DatabaseConnectionManager, TransactionContext, *DAO
+end note
+
+note as NRULES
+  <b>Design rules</b>
+  - Dependencies point one way only (top to bottom); there are no cycles.
+  - The client packages have no dependency on server.dao or jdbc:
+    only the server accesses the database, through the DAOs.
+  - Boundary depends on control, never the reverse: screens and the
+    server monitor are notified through listener interfaces owned by the
+    control packages (Observer), and the mock clearing adapter in
+    server.boundary implements the abstract port in server.control.
+  - client.control and server.control never import each other: they
+    communicate only over the network with braude-ocsf-plus messages
+    whose content is defined in common.protocol.
+  - Only server.dao uses jdbc. server.control demarcates transactions
+    through TransactionContext (server.dao); all SQL and connection
+    handling are in server.dao.
+  - <<import>>: the package uses the public elements of the target;
+    <<access>>: it uses the target's types (entities as data) privately.
+end note
+@enduml

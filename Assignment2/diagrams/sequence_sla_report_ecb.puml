@@ -24,11 +24,11 @@ Clock -> Sch : onMonthStarted(now)
 activate Sch
 Sch -> RCtl : generateMonthlyReports(previousMonth)
 activate RCtl
-RCtl -> DBM : getConnection()
+RCtl -> DBM : openContext()
 activate DBM
-DBM --> RCtl : conn
+DBM --> RCtl : tx
 deactivate DBM
-RCtl -> RDAO : exists(conn, SLA_COMPLIANCE, previousMonth)
+RCtl -> RDAO : exists(tx, SLA_COMPLIANCE, previousMonth)
 activate RDAO
 RDAO --> RCtl : exists
 deactivate RDAO
@@ -38,11 +38,11 @@ alt report for the month does not exist yet
   activate Gen
   Gen -> Gen : collectData(previousMonth)
   activate Gen
-  Gen -> DBM : getConnection()
+  Gen -> DBM : openContext()
   activate DBM
-  DBM --> Gen : conn
+  DBM --> Gen : tx
   deactivate DBM
-  Gen -> IDAO : findQualifyingForSla(conn, previousMonth)
+  Gen -> IDAO : findQualifyingForSla(tx, previousMonth)
   activate IDAO
   note right of IDAO
     Closed incidents whose closing time is in the month
@@ -62,14 +62,17 @@ alt report for the month does not exist yet
       mean = average of (last Completed task - incident opening);
       count 0 gives mean "N/A" (D-07, FR-18)
     end note
+    Gen -> Rep : addRow(row)
+    activate Rep
+    deactivate Rep
   end
   deactivate Gen
   Gen --> RCtl : report
   deactivate Gen
-  RCtl -> RDAO : save(conn, report)
+  RCtl -> RDAO : save(tx, report)
   activate RDAO
   deactivate RDAO
-  RCtl -> LOG : append(conn, entry)
+  RCtl -> LOG : append(tx, entry)
   activate LOG
   deactivate LOG
 else report for the month already exists
@@ -96,24 +99,25 @@ deactivate Auth
 alt user is a System Administrator
   Server -> RCtl : getStoredReports(user)
   activate RCtl
-  RCtl -> DBM : getConnection()
+  RCtl -> DBM : openContext()
   activate DBM
-  DBM --> RCtl : conn
+  DBM --> RCtl : tx
   deactivate DBM
-  RCtl -> RDAO : findAll(conn)
+  RCtl -> RDAO : findAll(tx)
   activate RDAO
   RDAO --> RCtl : reports
   deactivate RDAO
   RCtl --> Server : reports
   deactivate RCtl
-else any other role
-  Server -> DBM : getConnection()
+else request from a session without the System Administrator role (UC-06 2b, TEST-23)
+  Server -> DBM : openContext()
   activate DBM
-  DBM --> Server : conn
+  DBM --> Server : tx
   deactivate DBM
-  Server -> LOG : append(conn, rejectedEntry)
+  Server -> LOG : append(tx, rejectedEntry)
   activate LOG
   deactivate LOG
+  note right of Server : rejected - no report data is returned
 end
 
 Server --> Client : response
@@ -123,13 +127,20 @@ deactivate Client
 ACC --> UI : reports
 deactivate ACC
 
-loop for each month the Administrator selects
-  Admin -> UI : onReportSelected(reportId)
-  UI -> UI : displayReport(report)
+alt at least one stored report
+  loop for each month the Administrator selects
+    Admin -> UI : onReportSelected(reportId)
+    activate UI
+    UI -> UI : displayReport(report)
+    deactivate UI
+  end
+else no stored reports (UC-06 2a)
+  UI -> UI : showError("No reports have been generated yet.")
+  note right of UI : on-demand generation is offered (next section)
 end
 deactivate UI
 
-== Administrator generates the report on demand for a selected past month ==
+== Administrator requests the report on demand for a selected past month ==
 
 Admin -> UI : onGenerateSlaReportClicked(month)
 activate UI
@@ -143,34 +154,59 @@ Server -> Auth : verifyRole(user, SYSTEM_ADMINISTRATOR)
 activate Auth
 Auth --> Server : isAdmin
 deactivate Auth
-Server -> RCtl : generateSlaReport(month, user)
-activate RCtl
-RCtl -> RCtl : isCompletedPastMonth(month)
-activate RCtl
-deactivate RCtl
 
-alt month is a completed past month
-  RCtl -> Gen : generate(month)
-  activate Gen
-  note right of Gen : same collectData() / buildReport() steps as the automatic run
-  Gen --> RCtl : report
-  deactivate Gen
-  RCtl -> DBM : getConnection()
+alt user is a System Administrator
+  Server -> RCtl : generateSlaReport(month, user)
+  activate RCtl
+  RCtl -> RCtl : isCompletedPastMonth(month)
+  activate RCtl
+  deactivate RCtl
+
+  alt month is a completed past month
+    RCtl -> DBM : openContext()
+    activate DBM
+    DBM --> RCtl : tx
+    deactivate DBM
+    RCtl -> RDAO : findByMonth(tx, SLA_COMPLIANCE, month)
+    activate RDAO
+    RDAO --> RCtl : storedReport
+    deactivate RDAO
+
+    alt a report for the month is already stored
+      note right of RCtl
+        The stored report is returned; it is not generated
+        again (exactly one report per month, NFR-10, TEST-22)
+      end note
+    else no report for the month is stored yet
+      RCtl -> Gen : generate(month)
+      activate Gen
+      note right of Gen : same collectData() / buildReport() steps as the automatic run
+      Gen --> RCtl : report
+      deactivate Gen
+      RCtl -> RDAO : save(tx, report)
+      activate RDAO
+      deactivate RDAO
+      RCtl -> LOG : append(tx, entry)
+      activate LOG
+      deactivate LOG
+    end
+  else current or future month (UC-35 2a)
+    note right of RCtl : request rejected, no report stored (FR-17)
+  end
+
+  RCtl --> Server : result
+  deactivate RCtl
+else request from a session without the System Administrator role (UC-35 2b, TEST-23)
+  Server -> DBM : openContext()
   activate DBM
-  DBM --> RCtl : conn
+  DBM --> Server : tx
   deactivate DBM
-  RCtl -> RDAO : save(conn, report)
-  activate RDAO
-  deactivate RDAO
-  RCtl -> LOG : append(conn, entry)
+  Server -> LOG : append(tx, rejectedEntry)
   activate LOG
   deactivate LOG
-else current or future month
-  note right of RCtl : request rejected, no report stored (FR-17)
+  note right of Server : rejected - no report is stored and no report data is returned
 end
 
-RCtl --> Server : result
-deactivate RCtl
 Server --> Client : response
 deactivate Server
 Client --> ACC : response
@@ -178,7 +214,7 @@ deactivate Client
 ACC --> UI : result
 deactivate ACC
 
-alt report generated
+alt report returned (stored or newly generated)
   UI -> UI : displayReport(report)
 else month rejected
   UI -> UI : showError("Reports can be generated only for completed months.")

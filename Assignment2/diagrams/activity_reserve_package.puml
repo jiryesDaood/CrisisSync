@@ -19,7 +19,7 @@ endif
 
 |ReservationControl (System Controller)|
 :Begin transaction;
-:Lock incident, task and selected resources in ascending ID order (SELECT ... FOR UPDATE, wait at most 5 s);
+:Lock incident, then task, then selected resources in ascending ID order (SELECT ... FOR UPDATE, wait at most 5 s);
 :Verify task is still Ready and every selected resource is Available;
 if (All locks obtained and all checks passed?) then ([no])
   if (Failure reason?) then ([lock wait exceeded 5 s])

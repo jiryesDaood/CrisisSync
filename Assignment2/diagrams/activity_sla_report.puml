@@ -3,30 +3,56 @@ title Activity 2 - Generate and View SLA Compliance Report
 
 |System Administrator (Actor)|
 start
-:Open "Reports" and choose "Generate SLA Compliance Report";
-:Select month and choose "Generate";
+:Open "Reports";
 
 |ReportControl (System Controller)|
-if (Month is a completed past month?) then ([no])
-  :Display "Reports can be generated only for completed months.";
+if (User has the System Administrator role?) then ([no])
+  :Reject request and write rejected attempt to audit log;
   stop
 else ([yes])
 endif
-:Select qualifying incidents (status Closed, closed in the month, at least one Completed task);
-:Compute for each incident the time from opening to its last Completed task;
-repeat
-  :Take next incident type;
-  if (Qualifying incidents of this type?) then ([yes])
-    :Compute count and mean time (hh:mm);
-  else ([no])
-    :Set count 0 and mean "N/A";
+:Display stored reports grouped by month and report type;
+
+|System Administrator (Actor)|
+if (Requested action?) then ([view a stored report])
+  :Select the SLA Compliance Report of a month;
+  |ReportControl (System Controller)|
+  :Retrieve selected report;
+else ([generate for a past month])
+  |System Administrator (Actor)|
+  :Choose "Generate SLA Compliance Report", select month and choose "Generate";
+  |ReportControl (System Controller)|
+  if (Month is a completed past month?) then ([no])
+    :Display "Reports can be generated only for completed months.";
+    stop
+  else ([yes])
   endif
-repeat while (More incident types?) is ([yes]) not ([no])
-fork
-  :Store report with month and generation timestamp;
-fork again
-  :Write report generation to audit log;
-end fork
+  if (Report for the month already stored?) then ([yes])
+    :Retrieve stored report;
+  else ([no])
+    :Select qualifying incidents (status Closed, closed in the month, at least one Completed task);
+    note right
+      The same generation steps run automatically at 00:05
+      on the 1st of every month for the previous month
+      (UC-34, FR-14), and after server start-up for
+      missed months (NFR-10).
+    end note
+    :Compute for each incident the time from opening to its last Completed task;
+    repeat
+      :Take next incident type;
+      if (Qualifying incidents of this type?) then ([yes])
+        :Compute count and mean time (hh:mm);
+      else ([no])
+        :Set count 0 and mean "N/A";
+      endif
+    repeat while (More incident types?) is ([yes]) not ([no])
+    fork
+      :Store report with month and generation timestamp;
+    fork again
+      :Write report generation to audit log;
+    end fork
+  endif
+endif
 :Display report table (one row per incident type);
 
 |System Administrator (Actor)|
