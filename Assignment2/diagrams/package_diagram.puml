@@ -68,7 +68,7 @@ note as NRULES
   - The client packages have no dependency on server.dao or jdbc:
     only the server accesses the database, through the DAOs.
   - Boundary depends on control, never the reverse: screens and the
-    server monitor are notified through listener interfaces owned by the
+    server monitor are notified through abstract listener classes owned by the
     control packages (Observer), and the mock clearing adapter in
     server.boundary implements the abstract port in server.control.
   - client.control and server.control never import each other: they
