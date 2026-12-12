@@ -448,6 +448,7 @@ class SessionControl <<control>> {
   + connect(host: String, port: int): void
   + login(username: String, password: String): User
   + logout(): void
+  + getClient(): CrisisSyncClient
 }
 class IncidentClientControl <<control>> {
   + loadOpenIncidents(): List<Incident>
@@ -554,7 +555,8 @@ CrisisSyncServerApp "1" -- "1" ServerMonitorScreen : shows
 ' =====================================================================
 class CrisisSyncServer <<control>> {
   - connectedClients: Map<String, ClientConnectionInfo>
-  + CrisisSyncServer(port: int)
+  - currentClientId: ThreadLocal<String>
+  + CrisisSyncServer(port: int, dbUrl: String, dbUser: String, dbPassword: String)
   # onClientConnected(clientId: String, client: ConnectionToClient): void
   # onClientDisconnected(clientId: String, client: ConnectionToClient, reason: String): void
   + broadcastUpdate(action: Action, payload: Serializable): void
@@ -694,10 +696,12 @@ class DatabaseConnectionManager <<control>> {
   - dbUrl: String
   - dbUser: String
   - dbPassword: String
+  - sqlLog: Consumer<String>
   + openContext(): TransactionContext
 }
 class TransactionContext <<control>> {
   - connection: Connection
+  - sqlLog: Consumer<String>
   + begin(): void
   + commit(): void
   + rollback(): void
@@ -771,6 +775,7 @@ AdministrationControl "1" -- "1" UserDAO : persists through
 CrisisSyncServer "1" -- "1" AuditLogDAO : logs through
 CrisisSyncServer "1" -- "1" DatabaseConnectionManager : uses
 ReservationControl "1" -- "1" DatabaseConnectionManager : opens transactions through
+ResourceControl "1" -- "1" DatabaseConnectionManager : opens transactions through
 TaskControl "1" -- "1" DatabaseConnectionManager : opens transactions through
 ReportControl "1" -- "1" DatabaseConnectionManager : opens transactions through
 ReportGenerator "0..*" -- "1" DatabaseConnectionManager : opens transactions through

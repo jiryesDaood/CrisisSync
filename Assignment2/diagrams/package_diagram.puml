@@ -42,6 +42,7 @@ SB ..> CE : <<access>>
 SC ..> OP : <<import>>
 SC ..> CP : <<import>>
 SC ..> SD : <<import>>
+SC ..> DB : <<import>>
 SC ..> CE : <<access>>
 SD ..> CE : <<import>>
 SD ..> DB : <<import>>
@@ -74,7 +75,8 @@ note as NRULES
   - client.control and server.control never import each other: they
     communicate only over the network with braude-ocsf-plus messages
     whose content is defined in common.protocol.
-  - Only server.dao uses jdbc. server.control demarcates transactions
+  - Only server.dao runs SQL and opens connections (server.control
+    only catches SQLException). server.control demarcates transactions
     through TransactionContext (server.dao); all SQL and connection
     handling are in server.dao.
   - <<import>>: the package uses the public elements of the target;
