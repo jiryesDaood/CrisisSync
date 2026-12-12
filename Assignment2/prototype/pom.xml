@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>il.ac.braude</groupId>
+    <artifactId>crisissync-prototype</artifactId>
+    <version>1.0-SNAPSHOT</version>
+    <packaging>pom</packaging>
+
+    <name>CrisisSync - Assignment 2 Prototype (G14)</name>
+
+    <modules>
+        <!-- Course communication framework, reused unchanged -->
+        <module>braude-ocsf-plus</module>
+        <!-- common.entity + common.protocol, shared by client and server -->
+        <module>crisissync-common</module>
+        <!-- server.boundary / server.control / server.dao (the only module with MySQL) -->
+        <module>crisissync-server</module>
+        <!-- client.boundary / client.control (no database dependency) -->
+        <module>crisissync-client</module>
+    </modules>
+
+    <!-- JavaFX is not a Maven dependency: BellSoft Liberica Full JDK 25 ships it.
+         source/target (not release) so that javac sees the JDK's own javafx modules;
+         build with JAVA_HOME = Liberica Full JDK 25. -->
+    <properties>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <maven.compiler.source>25</maven.compiler.source>
+        <maven.compiler.target>25</maven.compiler.target>
+    </properties>
+</project>

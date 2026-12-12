@@ -8,3 +8,6 @@
 out/
 # Submission archives
 *.zip
+# Maven / Java build output
+target/
+*.class
